@@ -99,29 +99,31 @@ impl App {
 
     pub async fn get_user_id_by_name(&self, name: &str) -> Result<String> {
         let cached = self.users.get_id(name);
-        match cached {
-            Some(Some(id)) => return Ok(id),
-            Some(None) => {}
-            None => {
-                let request = GetUsersRequest::logins(vec![name]);
-                let response = self.helix_client.req_get(request, &*self.token).await?;
-                if let Some(user) = response.data.into_iter().next() {
-                    let user_id = user.id.to_string();
-                    self.users.insert(user_id.clone(), user.login.to_string());
-                    return Ok(user_id);
-                }
+        if let Some(Some(id)) = cached {
+            return Ok(id);
+        }
+        if let Some(id) = self.users.get_historical_id(name) {
+            return id.ok_or(Error::NotFound);
+        }
+
+        if cached.is_none() {
+            let request = GetUsersRequest::logins(vec![name]);
+            let response = self.helix_client.req_get(request, &*self.token).await?;
+            if let Some(user) = response.data.into_iter().next() {
+                let user_id = user.id.to_string();
+                self.users.insert(user_id.clone(), user.login.to_string());
+                return Ok(user_id);
             }
         }
 
-        // A Helix miss can still resolve from logs. A historical alias does
-        // not establish the current login and must stay out of the Helix cache.
-        if let Some(user_id) = db::get_user_id_by_login_history(&self.db, name).await? {
-            return Ok(user_id);
-        }
-        if cached.is_none() {
+        // A Helix miss can still resolve from logs. Keep those results separate
+        // so channel joins and other callers of get_users still require Helix IDs.
+        let id = db::get_user_id_by_login_history(&self.db, name).await?;
+        if id.is_none() && cached.is_none() {
             self.users.insert_optional(None, Some(name.to_owned()));
         }
-        Err(Error::NotFound)
+        self.users.insert_historical_id(name.to_owned(), id.clone());
+        id.ok_or(Error::NotFound)
     }
 
     pub async fn optout_user(&self, _user_id: &str) -> anyhow::Result<()> {

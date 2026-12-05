@@ -1572,15 +1572,18 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn historical_login_resolves_without_replacing_current_login() {
+    async fn app_with_login_history(
+        response: Vec<u8>,
+    ) -> (App, tokio::task::JoinHandle<Result<(), std::io::Error>>) {
         crate::install_rustls_crypto_provider();
         let router = Router::new().route(
             "/",
-            get(|uri: axum::http::Uri| async move {
-                assert!(uri.query().unwrap().contains("FROM+username_history"));
-                // RowBinary encoding of the single String result, user ID "1".
-                vec![1, b'1']
+            get(move |uri: axum::http::Uri| {
+                let response = response.clone();
+                async move {
+                    assert!(uri.query().unwrap().contains("FROM+username_history"));
+                    response
+                }
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1592,7 +1595,18 @@ mod tests {
                 .with_url(format!("http://{address}"))
                 .with_compression(clickhouse::Compression::None),
         );
+        (app, server)
+    }
+
+    #[tokio::test]
+    async fn historical_login_is_cached_without_replacing_current_login() {
+        // RowBinary encoding of one String result, user ID "1".
+        let (app, server) = app_with_login_history(vec![1, b'1']).await;
         app.users.insert_optional(None, Some("oldname".to_owned()));
+
+        assert_eq!(app.get_user_id_by_name("oldname").await.unwrap(), "1");
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
 
         assert_eq!(app.get_user_id_by_name("oldname").await.unwrap(), "1");
         assert_eq!(
@@ -1604,7 +1618,27 @@ mod tests {
             Some("channelone"),
         );
         assert_eq!(app.users.get_id("oldname"), Some(None));
+
+        app.users.insert("2".to_owned(), "oldname".to_owned());
+        assert_eq!(app.get_user_id_by_name("oldname").await.unwrap(), "2");
+    }
+
+    #[tokio::test]
+    async fn missing_login_is_cached_after_checking_history() {
+        let (app, server) = app_with_login_history(Vec::new()).await;
+        app.users.insert_optional(None, Some("unknown".to_owned()));
+
+        assert!(matches!(
+            app.get_user_id_by_name("unknown").await,
+            Err(crate::error::Error::NotFound)
+        ));
         server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+
+        assert!(matches!(
+            app.get_user_id_by_name("unknown").await,
+            Err(crate::error::Error::NotFound)
+        ));
     }
 
     #[tokio::test]
