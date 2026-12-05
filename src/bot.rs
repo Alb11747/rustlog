@@ -1573,6 +1573,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn historical_login_resolves_without_replacing_current_login() {
+        crate::install_rustls_crypto_provider();
+        let router = Router::new().route(
+            "/",
+            get(|uri: axum::http::Uri| async move {
+                assert!(uri.query().unwrap().contains("FROM+username_history"));
+                // RowBinary encoding of the single String result, user ID "1".
+                vec![1, b'1']
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let mut app = test_app();
+        app.db = Arc::new(
+            clickhouse::Client::default()
+                .with_url(format!("http://{address}"))
+                .with_compression(clickhouse::Compression::None),
+        );
+        app.users.insert_optional(None, Some("oldname".to_owned()));
+
+        assert_eq!(app.get_user_id_by_name("oldname").await.unwrap(), "1");
+        assert_eq!(
+            app.get_users(vec!["1".to_owned()], vec![], false)
+                .await
+                .unwrap()
+                .get("1")
+                .map(String::as_str),
+            Some("channelone"),
+        );
+        assert_eq!(app.users.get_id("oldname"), Some(None));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn stored_id_lookup_failure_prevents_backfill_insert() {
         let router = Router::new().route(
             "/api/v2/recent-messages/{channel}",

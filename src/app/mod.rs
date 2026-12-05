@@ -98,33 +98,30 @@ impl App {
     }
 
     pub async fn get_user_id_by_name(&self, name: &str) -> Result<String> {
-        match self.users.get_id(name) {
-            Some(Some(id)) => Ok(id),
-            Some(None) => Err(Error::NotFound),
+        let cached = self.users.get_id(name);
+        match cached {
+            Some(Some(id)) => return Ok(id),
+            Some(None) => {}
             None => {
                 let request = GetUsersRequest::logins(vec![name]);
                 let response = self.helix_client.req_get(request, &*self.token).await?;
-                match response.data.into_iter().next() {
-                    Some(user) => {
-                        let user_id = user.id.to_string();
-                        self.users.insert(user_id.clone(), user.login.to_string());
-                        Ok(user_id)
-                    }
-                    // Suspended or deactivated users are not returned by
-                    // Helix, but their id may still be known from logs
-                    None => match db::get_user_id_by_login_history(&self.db, name).await? {
-                        Some(user_id) => {
-                            self.users.insert(user_id.clone(), name.to_owned());
-                            Ok(user_id)
-                        }
-                        None => {
-                            self.users.insert_optional(None, Some(name.to_owned()));
-                            Err(Error::NotFound)
-                        }
-                    },
+                if let Some(user) = response.data.into_iter().next() {
+                    let user_id = user.id.to_string();
+                    self.users.insert(user_id.clone(), user.login.to_string());
+                    return Ok(user_id);
                 }
             }
         }
+
+        // A Helix miss can still resolve from logs. A historical alias does
+        // not establish the current login and must stay out of the Helix cache.
+        if let Some(user_id) = db::get_user_id_by_login_history(&self.db, name).await? {
+            return Ok(user_id);
+        }
+        if cached.is_none() {
+            self.users.insert_optional(None, Some(name.to_owned()));
+        }
+        Err(Error::NotFound)
     }
 
     pub async fn optout_user(&self, _user_id: &str) -> anyhow::Result<()> {
