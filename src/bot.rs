@@ -892,7 +892,10 @@ fn structured_event_identity(message: &StructuredMessage<'_>) -> String {
         format!("uuid:{message_id}")
     } else {
         let mut canonical_message = message.clone();
-        // IRC tag order can differ between live messages and recent-message replay.
+        // Older replay rows can still carry Robotty metadata, and tag order can differ.
+        canonical_message
+            .extra_tags
+            .retain(|(key, _)| !is_recent_messages_metadata_tag(key));
         canonical_message.extra_tags.sort_unstable();
         let canonical = serde_json::to_vec(&canonical_message)
             .expect("serializing a structured message for deduplication cannot fail");
@@ -1722,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn event_identity_ignores_extra_tag_order_without_changing_stored_tags() {
+    fn event_identity_ignores_legacy_robotty_tags_without_changing_stored_tags() {
         let parse = |raw: &str| {
             crate::db::schema::StructuredMessage::from_unstructured(
                 &crate::db::schema::UnstructuredMessage {
@@ -1736,9 +1739,9 @@ mod tests {
             .into_owned()
         };
         let live = parse("@room-id=1;target-user-id=200;ban-duration=60;tmi-sent-ts=1704067200000 :tmi.twitch.tv CLEARCHAT #channelone :user");
-        let replay = parse("@ban-duration=60;tmi-sent-ts=1704067200000;room-id=1;target-user-id=200 :tmi.twitch.tv CLEARCHAT #channelone :user");
+        let replay = parse("@historical=1;rm-received-ts=1704067200123;ban-duration=60;tmi-sent-ts=1704067200000;room-id=1;target-user-id=200 :tmi.twitch.tv CLEARCHAT #channelone :user");
         let different_duration = parse("@ban-duration=120;tmi-sent-ts=1704067200000;room-id=1;target-user-id=200 :tmi.twitch.tv CLEARCHAT #channelone :user");
-        let original_tags = live.extra_tags.clone();
+        let original_tags = replay.extra_tags.clone();
 
         assert_ne!(live.extra_tags, replay.extra_tags);
         assert_eq!(
@@ -1749,7 +1752,7 @@ mod tests {
             structured_event_identity(&live),
             structured_event_identity(&different_duration)
         );
-        assert_eq!(live.extra_tags, original_tags);
+        assert_eq!(replay.extra_tags, original_tags);
     }
 
     #[test]
