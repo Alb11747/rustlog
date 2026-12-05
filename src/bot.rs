@@ -565,10 +565,13 @@ impl Bot {
         }
         if response.error.is_some() || response.error_code.is_some() {
             warn!(
-                "Recent-message backfill skipped for {channel_login}: error={:?} error_code={:?}",
+                "Recent-message service status for {channel_login}: error={:?} error_code={:?}",
                 response.error, response.error_code
             );
-            return Ok(());
+            // Robotty can still have buffered messages before it rejoins.
+            if response.error_code.as_deref() != Some("channel_not_joined") {
+                return Ok(());
+            }
         }
 
         let response_count = response.messages.len();
@@ -1661,6 +1664,28 @@ mod tests {
         assert!(timeout(Duration::from_millis(50), writer_rx.recv())
             .await
             .is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_messages_when_robotty_has_not_joined() {
+        let router = Router::new().route(
+            "/api/v2/recent-messages/{channel}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "messages": [UUID_MESSAGE],
+                    "error": "The service has not joined the channel yet",
+                    "error_code": "channel_not_joined"
+                }))
+            }),
+        );
+        let (bot, mut writer_rx, server) = bot_with_server(router).await;
+        bot.fetch_recent_messages_for_channel("channelone", "1")
+            .await
+            .unwrap();
+
+        assert_eq!(writer_rx.try_recv().unwrap().user_friendly_text(), "hello");
+        assert!(writer_rx.try_recv().is_err());
         server.abort();
     }
 
