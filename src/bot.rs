@@ -94,6 +94,12 @@ struct PreparedMessage {
     dedupe_key: String,
 }
 
+enum WriteOutcome {
+    Queued,
+    Duplicate,
+    ChannelRemoved,
+}
+
 struct BackfillState {
     restart_requested: bool,
     wakeup: Arc<Notify>,
@@ -272,9 +278,7 @@ impl Bot {
             }
         }
 
-        if self.claim_message(&prepared.dedupe_key) {
-            self.write_prepared(prepared).await?;
-        }
+        self.write_prepared_for_channel(prepared, false).await?;
 
         Ok(())
     }
@@ -345,22 +349,30 @@ impl Bot {
             .is_fresh()
     }
 
-    async fn write_prepared(&self, prepared: PreparedMessage) -> anyhow::Result<()> {
-        self.write_prepared_for_channel(prepared, false).await
-    }
-
     async fn write_prepared_for_channel(
         &self,
         prepared: PreparedMessage,
         require_joined: bool,
-    ) -> anyhow::Result<()> {
-        let message = prepared.message;
-        if !self.should_write_message(&message, require_joined) {
-            return Ok(());
+    ) -> anyhow::Result<WriteOutcome> {
+        if self
+            .recent_message_dedupe
+            .contains_key(&prepared.dedupe_key)
+        {
+            return Ok(WriteOutcome::Duplicate);
         }
         let permit = self.writer_tx.reserve().await?;
-        if !self.should_write_message(&message, require_joined) {
-            return Ok(());
+        let message = prepared.message;
+        // Hold membership stable from the final check through enqueueing. A replay
+        // which loses membership while waiting must leave the key free for live IRC.
+        let channels = require_joined.then(|| self.app.config.channels.read().unwrap());
+        if channels
+            .as_ref()
+            .is_some_and(|channels| !channels.contains(message.channel_id.as_ref()))
+        {
+            return Ok(WriteOutcome::ChannelRemoved);
+        }
+        if !self.claim_message(&prepared.dedupe_key) {
+            return Ok(WriteOutcome::Duplicate);
         }
 
         if !message.channel_id.is_empty() {
@@ -369,22 +381,7 @@ impl Bot {
                 .inc();
         }
         permit.send(message);
-        Ok(())
-    }
-
-    fn should_write_message(&self, message: &StructuredMessage<'_>, require_joined: bool) -> bool {
-        if require_joined
-            && !self
-                .app
-                .config
-                .channels
-                .read()
-                .unwrap()
-                .contains(message.channel_id.as_ref())
-        {
-            return false;
-        }
-        true
+        Ok(WriteOutcome::Queued)
     }
 
     async fn trigger_recent_messages_fetch(
@@ -648,15 +645,16 @@ impl Bot {
                 existing_duplicates += 1;
                 continue;
             }
-            if !self.claim_message(&prepared.dedupe_key) {
-                recent_duplicates += 1;
-                continue;
-            }
-            if let Err(err) = self.write_prepared_for_channel(prepared, true).await {
-                write_failures += 1;
-                warn!("Could not store recent-message backfill event for {channel_login}: {err}");
-            } else {
-                stored += 1;
+            match self.write_prepared_for_channel(prepared, true).await {
+                Ok(WriteOutcome::Queued) => stored += 1,
+                Ok(WriteOutcome::Duplicate) => recent_duplicates += 1,
+                Ok(WriteOutcome::ChannelRemoved) => break,
+                Err(err) => {
+                    write_failures += 1;
+                    warn!(
+                        "Could not store recent-message backfill event for {channel_login}: {err}"
+                    );
+                }
             }
         }
 
@@ -934,7 +932,7 @@ mod tests {
     use twitch_irc::message::IRCMessage;
 
     const REPLAYED_COMMAND: &str = "@room-id=1;user-id=200;tmi-sent-ts=1704067200000;id=robotty-command;display-name=admin;badge-info=;badges=;color=;user-type=;emotes=;flags= :admin!admin@admin.tmi.twitch.tv PRIVMSG #channelone :!rustlog optout secret-code";
-    const UUID_MESSAGE: &str = "@room-id=1;user-id=200;tmi-sent-ts=1704067200000;id=272e342c-5864-4c59-b730-25908cdb7f57;display-name=user;badges=;color=;user-type=;emotes=;flags= :user!user@user.tmi.twitch.tv PRIVMSG #channelone :hello";
+    const UUID_MESSAGE: &str = "@room-id=1;user-id=200;tmi-sent-ts=1704067200000;id=272e342c-5864-4c59-b730-25908cdb7f57;display-name=user;badge-info=;badges=;color=;user-type=;emotes=;flags= :user!user@user.tmi.twitch.tv PRIVMSG #channelone :hello";
 
     fn test_app() -> App {
         let config: Config = serde_json::from_value(serde_json::json!({
@@ -1070,7 +1068,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_rechecks_channel_after_waiting_for_writer_capacity() {
+    async fn replay_cancelled_while_waiting_for_capacity_does_not_suppress_live_message() {
         let (mut bot, _, server) = bot_with_server(Router::new()).await;
         let (writer_tx, mut writer_rx) = mpsc::channel(1);
         bot.writer_tx = writer_tx;
@@ -1082,9 +1080,21 @@ mod tests {
         let pending = bot.write_prepared_for_channel(prepared, true);
         tokio::pin!(pending);
         assert!(futures::poll!(&mut pending).is_pending());
+
+        let client = test_irc_client();
+        let live = ServerMessage::try_from(IRCMessage::parse(UUID_MESSAGE).unwrap()).unwrap();
+        let live = bot.handle_message(live, &client, None);
+        tokio::pin!(live);
+        assert!(futures::poll!(&mut live).is_pending());
+
         bot.app.config.channels.write().unwrap().remove("1");
         writer_rx.recv().await.unwrap();
-        pending.await.unwrap();
+        assert!(matches!(
+            pending.await.unwrap(),
+            super::WriteOutcome::ChannelRemoved
+        ));
+        live.await.unwrap();
+        assert_eq!(writer_rx.try_recv().unwrap().user_friendly_text(), "hello");
         assert!(writer_rx.try_recv().is_err());
         server.abort();
     }
@@ -1094,9 +1104,9 @@ mod tests {
         let (bot, mut writer_rx, server) = bot_with_server(Router::new()).await;
         bot.app.config.opt_out.insert("200".to_string(), true);
         bot.app.config.opt_out.insert("1".to_string(), true);
-        for require_joined in [false, true] {
+        for (raw, require_joined) in [(UUID_MESSAGE, false), (REPLAYED_COMMAND, true)] {
             let prepared = bot
-                .prepare_message(IRCMessage::parse(UUID_MESSAGE).unwrap(), UUID_MESSAGE)
+                .prepare_message(IRCMessage::parse(raw).unwrap(), raw)
                 .unwrap()
                 .unwrap();
             timeout(
@@ -1653,8 +1663,12 @@ mod tests {
             .prepare_message(message, REPLAYED_COMMAND)
             .unwrap()
             .unwrap();
-        assert!(bot.claim_message(&prepared.dedupe_key));
-        bot.write_prepared(prepared).await.unwrap();
+        assert!(matches!(
+            bot.write_prepared_for_channel(prepared, false)
+                .await
+                .unwrap(),
+            super::WriteOutcome::Queued
+        ));
 
         bot.fetch_recent_messages_for_channel("channelone", "1")
             .await
